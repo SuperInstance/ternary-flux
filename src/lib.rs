@@ -258,9 +258,7 @@ impl FluxGraph {
                 .edges
                 .iter()
                 .filter(|e| e.to == node_id)
-                .filter_map(|e| {
-                    node_values.get(&e.from).map(|&v| (e, v))
-                })
+                .filter_map(|e| node_values.get(&e.from).map(|&v| (e, v)))
                 .collect();
 
             if !incoming.is_empty() {
@@ -327,7 +325,10 @@ impl FluxObserver {
     /// Get flow history for an edge.
     pub fn history(&self, from: &str, to: &str) -> &[Ternary] {
         let key = format!("{}->{}", from, to);
-        self.flow_history.get(&key).map(|h| h.as_slice()).unwrap_or(&[])
+        self.flow_history
+            .get(&key)
+            .map(|h| h.as_slice())
+            .unwrap_or(&[])
     }
 
     /// Detect anomalous values: values that appear less than threshold fraction.
@@ -466,7 +467,11 @@ impl FluxCompiler {
     }
 
     /// Execute a compiled flux plan with given input values.
-    pub fn execute(compiled: &CompiledFlux, nodes: &mut HashMap<String, FluxNode>, input_values: &[(String, Ternary)]) -> Vec<Option<Ternary>> {
+    pub fn execute(
+        compiled: &CompiledFlux,
+        nodes: &mut HashMap<String, FluxNode>,
+        input_values: &[(String, Ternary)],
+    ) -> Vec<Option<Ternary>> {
         let mut node_values: HashMap<String, Ternary> = HashMap::new();
         for (id, val) in input_values {
             node_values.insert(id.clone(), *val);
@@ -482,7 +487,9 @@ impl FluxCompiler {
                     .inputs
                     .iter()
                     .filter_map(|(src, weight)| {
-                        node_values.get(src).map(|&v| ternary_multiply(v, *weight).to_i8())
+                        node_values
+                            .get(src)
+                            .map(|&v| ternary_multiply(v, *weight).to_i8())
                     })
                     .sum();
                 Ternary::from_i8(sum.clamp(-1, 1))
@@ -542,9 +549,18 @@ mod tests {
 
     #[test]
     fn test_ternary_multiply() {
-        assert_eq!(ternary_multiply(Ternary::Negative, Ternary::Negative), Ternary::Positive);
-        assert_eq!(ternary_multiply(Ternary::Positive, Ternary::Zero), Ternary::Zero);
-        assert_eq!(ternary_multiply(Ternary::Negative, Ternary::Positive), Ternary::Negative);
+        assert_eq!(
+            ternary_multiply(Ternary::Negative, Ternary::Negative),
+            Ternary::Positive
+        );
+        assert_eq!(
+            ternary_multiply(Ternary::Positive, Ternary::Zero),
+            Ternary::Zero
+        );
+        assert_eq!(
+            ternary_multiply(Ternary::Negative, Ternary::Positive),
+            Ternary::Negative
+        );
     }
 
     #[test]
@@ -633,7 +649,10 @@ mod tests {
     #[test]
     fn test_flux_balancer_balance_outputs() {
         let outputs = FluxBalancer::balance_outputs(&[Ternary::Positive], 3);
-        assert_eq!(outputs, vec![Ternary::Positive, Ternary::Positive, Ternary::Positive]);
+        assert_eq!(
+            outputs,
+            vec![Ternary::Positive, Ternary::Positive, Ternary::Positive]
+        );
     }
 
     #[test]
@@ -646,7 +665,10 @@ mod tests {
 
     #[test]
     fn test_flux_balancer_is_balanced() {
-        assert!(FluxBalancer::is_balanced(&[Ternary::Positive, Ternary::Negative]));
+        assert!(FluxBalancer::is_balanced(&[
+            Ternary::Positive,
+            Ternary::Negative
+        ]));
         assert!(FluxBalancer::is_balanced(&[Ternary::Zero, Ternary::Zero]));
         assert!(!FluxBalancer::is_balanced(&[Ternary::Positive]));
     }
@@ -674,7 +696,11 @@ mod tests {
         graph.add_output("inv");
         let compiled = FluxCompiler::compile(&graph).unwrap();
         let mut nodes = graph.nodes.clone();
-        let result = FluxCompiler::execute(&compiled, &mut nodes, &[("in".to_string(), Ternary::Positive)]);
+        let result = FluxCompiler::execute(
+            &compiled,
+            &mut nodes,
+            &[("in".to_string(), Ternary::Positive)],
+        );
         assert_eq!(result, vec![Some(Ternary::Negative)]);
     }
 
