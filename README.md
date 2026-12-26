@@ -14,7 +14,7 @@ Values in SuperInstance don't just sit still — they flow. A sensor reading pro
 
 **FluxObserver**: Watches flow over time, records history, and detects anomalies — values that appear less frequently than a threshold.
 
-**FluxBalancer**: Ensures conservation: the sum of outputs should equal the sum of inputs (in clamped ternary arithmetic).
+**FluxBalancer**: Gives every output the sign of the summed inputs, and reports whether two sets of values have the same sum. Copying a sign to several outputs keeps the sign, not the sum.
 
 **FluxCompiler**: Flattens the graph into a sequential execution plan (topological order) that can be evaluated without graph traversal on each step.
 
@@ -24,7 +24,7 @@ Values in SuperInstance don't just sit still — they flow. A sensor reading pro
 
 ```toml
 [dependencies]
-ternary-flux = "0.1"
+ternary-flux = "0.2"
 ```
 
 ```rust
@@ -35,21 +35,21 @@ let mut graph = FluxGraph::new();
 graph.add_node(FluxNode::new("input"));
 graph.add_node(FluxNode::inverter("inv"));
 graph.add_node(FluxNode::new("output"));
-graph.connect("input", "inv", Ternary::Positive);
-graph.connect("inv", "output", Ternary::Positive);
-graph.add_input("input");
-graph.add_output("output");
+graph.connect("input", "inv", Ternary::Positive).unwrap();
+graph.connect("inv", "output", Ternary::Positive).unwrap();
+graph.add_input("input").unwrap();
+graph.add_output("output").unwrap();
 
 // Evaluate: Positive input becomes Negative after inversion
 let result = graph.evaluate(&[("input".to_string(), Ternary::Positive)]);
-assert_eq!(result, vec![Some(Ternary::Negative)]);
+assert_eq!(result, Ok(vec![Ternary::Negative]));
 
 // Or compile for repeated evaluation
 let compiled = FluxCompiler::compile(&graph).unwrap();
 let mut nodes = graph.nodes.clone();
 let result = FluxCompiler::execute(&compiled, &mut nodes,
     &[("input".to_string(), Ternary::Positive)]);
-assert_eq!(result, vec![Some(Ternary::Negative)]);
+assert_eq!(result, Ok(vec![Ternary::Negative]));
 ```
 
 ## API Overview
@@ -60,18 +60,18 @@ assert_eq!(result, vec![Some(Ternary::Negative)]);
 | `FluxNode` | Transform node with lookup table (identity, inverter, constant) |
 | `FluxEdge` | Weighted connection using ternary multiplication |
 | `FluxObserver` | Records flow history and detects anomalous values |
-| `FluxBalancer` | Redistributes outputs for conservation |
+| `FluxBalancer` | Sets outputs to the sign of the inputs; compares sums |
 | `FluxCompiler` | Compiles graph to sequential execution plan |
 | `CompiledFlux` | Flattened execution plan with ordered steps |
 | `Ternary` | The three values: Negative, Zero, Positive |
 
 ## How It Works
 
-Evaluation uses topological sorting (Kahn's algorithm) to process nodes in dependency order. For each node, incoming values are collected from edges, weighted by ternary multiplication, summed, and clamped to {-1, 0, +1}. This aggregated input is then transformed by the node's lookup table.
+Evaluation uses topological sorting (Kahn's algorithm) to process nodes in dependency order. For each node, its external value (if one is given) and its incoming values, weighted by ternary multiplication, are summed and clamped to {-1, 0, +1}. A node with neither gets zero. This aggregated input is then transformed by the node's lookup table.
 
 The FluxCompiler pre-computes the topological order and edge structure into a flat `Vec<ExecutionStep>`. Each step contains the node ID and its input sources. Execution is then a simple loop — no graph traversal needed. This is significantly faster for repeated evaluation of the same graph structure.
 
-Cycle detection is built into the topological sort: if the sorted order contains fewer nodes than the graph, a cycle exists and compilation/evaluation fails gracefully.
+Cycle detection is built into the topological sort: if the sorted order contains fewer nodes than the graph, a cycle exists and compilation/evaluation returns `FluxError::Cycle`.
 
 The FluxObserver maintains a per-edge history of ternary values. Anomaly detection finds values whose frequency falls below a threshold fraction — useful for detecting when a normally-stable flow suddenly produces unusual values.
 

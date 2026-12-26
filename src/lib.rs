@@ -8,7 +8,48 @@
 //! flow for conservation), and `FluxCompiler` (compiles flux graphs to
 //! efficient runtime execution plans).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+
+/// Most outputs [`FluxBalancer::balance_outputs`] will produce.
+pub const MAX_OUTPUTS: usize = 1 << 24;
+
+/// Why a graph could not be built or run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FluxError {
+    /// An edge, input, output or value names a node that does not exist.
+    UnknownNode(String),
+    /// The graph has a cycle.
+    Cycle,
+    /// Two values were given for the same node.
+    DuplicateInput(String),
+    /// More than [`MAX_OUTPUTS`] outputs were asked for.
+    TooManyOutputs(usize),
+    /// The anomaly threshold is not a finite number.
+    InvalidThreshold,
+}
+
+impl std::fmt::Display for FluxError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownNode(id) => write!(f, "unknown node {id:?}"),
+            Self::Cycle => write!(f, "the graph has a cycle"),
+            Self::DuplicateInput(id) => write!(f, "two input values for node {id:?}"),
+            Self::TooManyOutputs(n) => write!(f, "{n} outputs is too many"),
+            Self::InvalidThreshold => write!(f, "anomaly threshold is not finite"),
+        }
+    }
+}
+
+impl std::error::Error for FluxError {}
+
+/// The sign of the sum, counted wide enough that it cannot overflow.
+fn total(values: impl IntoIterator<Item = Ternary>) -> i64 {
+    values.into_iter().map(|t| i64::from(t.to_i8())).sum()
+}
+
+fn sign(sum: i64) -> Ternary {
+    Ternary::from_i8(sum.signum() as i8)
+}
 
 // ── Ternary Value ──────────────────────────────────────────────────────────
 
@@ -93,15 +134,6 @@ impl FluxNode {
         self.output = Some(output);
         output
     }
-
-    /// Get the index for a ternary value (for transform array access).
-    fn index(v: Ternary) -> usize {
-        match v {
-            Ternary::Negative => 0,
-            Ternary::Zero => 1,
-            Ternary::Positive => 2,
-        }
-    }
 }
 
 // ── Flux Edge ──────────────────────────────────────────────────────────────
@@ -158,6 +190,12 @@ pub struct FluxGraph {
     pub outputs: Vec<String>,
 }
 
+impl Default for FluxGraph {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl FluxGraph {
     pub fn new() -> Self {
         Self {
@@ -173,23 +211,49 @@ impl FluxGraph {
         self.nodes.insert(node.id.clone(), node);
     }
 
-    /// Connect two nodes with a weighted edge.
-    pub fn connect(&mut self, from: &str, to: &str, weight: Ternary) {
+    pub fn connect(&mut self, from: &str, to: &str, weight: Ternary) -> Result<(), FluxError> {
+        self.known(from)?;
+        self.known(to)?;
         self.edges.push(FluxEdge::new(from, to, weight));
+        Ok(())
     }
 
-    /// Mark a node as an input.
-    pub fn add_input(&mut self, node_id: &str) {
-        if self.nodes.contains_key(node_id) && !self.inputs.contains(&node_id.to_string()) {
+    /// Mark a node as an external input.
+    pub fn add_input(&mut self, node_id: &str) -> Result<(), FluxError> {
+        self.known(node_id)?;
+        if !self.inputs.iter().any(|i| i == node_id) {
             self.inputs.push(node_id.to_string());
         }
+        Ok(())
     }
 
     /// Mark a node as an output.
-    pub fn add_output(&mut self, node_id: &str) {
-        if self.nodes.contains_key(node_id) && !self.outputs.contains(&node_id.to_string()) {
+    pub fn add_output(&mut self, node_id: &str) -> Result<(), FluxError> {
+        self.known(node_id)?;
+        if !self.outputs.iter().any(|i| i == node_id) {
             self.outputs.push(node_id.to_string());
         }
+        Ok(())
+    }
+
+    fn known(&self, id: &str) -> Result<(), FluxError> {
+        if self.nodes.contains_key(id) {
+            Ok(())
+        } else {
+            Err(FluxError::UnknownNode(id.to_string()))
+        }
+    }
+
+    /// The fields are public, so check every reference again before running.
+    fn check(&self) -> Result<(), FluxError> {
+        for edge in &self.edges {
+            self.known(&edge.from)?;
+            self.known(&edge.to)?;
+        }
+        for id in self.inputs.iter().chain(&self.outputs) {
+            self.known(id)?;
+        }
+        Ok(())
     }
 
     /// Get incoming edges for a node.
@@ -202,15 +266,18 @@ impl FluxGraph {
         self.edges.iter().filter(|e| e.from == node_id).collect()
     }
 
-    /// Topological sort of nodes for evaluation order.
-    /// Uses Kahn's algorithm. Returns None if cycle detected.
+    /// Node ids with every source before its targets. `None` if the graph has
+    /// a cycle or an edge names a node that does not exist.
     pub fn topological_order(&self) -> Option<Vec<String>> {
-        let mut in_degree: HashMap<&str, usize> = HashMap::new();
-        for id in self.nodes.keys() {
-            in_degree.insert(id.as_str(), 0);
-        }
+        let mut in_degree: BTreeMap<&str, usize> =
+            self.nodes.keys().map(|id| (id.as_str(), 0)).collect();
+        let mut targets: HashMap<&str, Vec<&str>> = HashMap::new();
         for edge in &self.edges {
-            *in_degree.entry(edge.to.as_str()).or_insert(0) += 1;
+            if !in_degree.contains_key(edge.from.as_str()) {
+                return None;
+            }
+            *in_degree.get_mut(edge.to.as_str())? += 1;
+            targets.entry(&edge.from).or_default().push(&edge.to);
         }
         let mut queue: Vec<&str> = in_degree
             .iter()
@@ -220,69 +287,28 @@ impl FluxGraph {
         let mut order = Vec::new();
         while let Some(id) = queue.pop() {
             order.push(id.to_string());
-            for edge in self.edges.iter().filter(|e| e.from == id) {
-                let deg = in_degree.get_mut(edge.to.as_str()).unwrap();
+            for &to in targets.get(id).into_iter().flatten() {
+                let deg = in_degree.get_mut(to)?;
                 *deg -= 1;
                 if *deg == 0 {
-                    queue.push(&edge.to);
+                    queue.push(to);
                 }
             }
         }
-        if order.len() == self.nodes.len() {
-            Some(order)
-        } else {
-            None
-        }
+        (order.len() == self.nodes.len()).then_some(order)
     }
 
-    /// Evaluate the graph with given input values.
-    /// Returns output values in the order of `self.outputs`.
-    pub fn evaluate(&mut self, input_values: &[(String, Ternary)]) -> Vec<Option<Ternary>> {
-        // Set input values
-        let mut node_values: HashMap<String, Ternary> = HashMap::new();
-        for (id, val) in input_values {
-            if self.nodes.contains_key(id) {
-                node_values.insert(id.clone(), *val);
-            }
-        }
-
-        let order = match self.topological_order() {
-            Some(o) => o,
-            None => return self.outputs.iter().map(|_| None).collect(),
-        };
-
-        // Process nodes in topological order
-        for node_id in order {
-            // Collect inputs from incoming edges
-            let incoming: Vec<(&FluxEdge, Ternary)> = self
-                .edges
-                .iter()
-                .filter(|e| e.to == node_id)
-                .filter_map(|e| {
-                    node_values.get(&e.from).map(|&v| (e, v))
-                })
-                .collect();
-
-            if !incoming.is_empty() {
-                // Aggregate inputs: sum of weighted values, then ternary clamp
-                let sum: i8 = incoming
-                    .iter()
-                    .map(|(edge, val)| edge.apply_weight(*val).to_i8())
-                    .sum();
-                let clamped = sum.clamp(-1, 1);
-                let input_val = Ternary::from_i8(clamped);
-                if let Some(node) = self.nodes.get_mut(&node_id) {
-                    let output = node.evaluate(input_val);
-                    node_values.insert(node_id, output);
-                }
-            }
-            // If no incoming edges, value was set by input_values
-        }
-
-        self.outputs
-            .iter()
-            .map(|id| node_values.get(id).copied())
-            .collect()
+    /// Run the graph once and return the value of each output, in the order
+    /// they were added. Same rules as [`FluxCompiler::execute`].
+    ///
+    /// A node's input is the sign of the sum of its external value, if one is
+    /// given, and its weighted incoming values. With neither, it is zero.
+    pub fn evaluate(
+        &mut self,
+        input_values: &[(String, Ternary)],
+    ) -> Result<Vec<Ternary>, FluxError> {
+        let compiled = FluxCompiler::compile(self)?;
+        FluxCompiler::execute(&compiled, &mut self.nodes, input_values)
     }
 
     /// Number of nodes.
@@ -305,7 +331,7 @@ impl FluxGraph {
 #[derive(Debug, Clone)]
 pub struct FluxObserver {
     /// Edge ID ("from->to") → history of values observed.
-    flow_history: HashMap<String, Vec<Ternary>>,
+    flow_history: HashMap<(String, String), Vec<Ternary>>,
     /// Anomaly threshold: if a value differs from the majority more than this fraction.
     pub anomaly_threshold: f64,
 }
@@ -318,49 +344,49 @@ impl FluxObserver {
         }
     }
 
-    /// Record a flow observation on an edge.
+    /// Record a value seen on the edge from `from` to `to`.
     pub fn observe(&mut self, from: &str, to: &str, value: Ternary) {
-        let key = format!("{}->{}", from, to);
+        let key = (from.to_string(), to.to_string());
         self.flow_history.entry(key).or_default().push(value);
     }
 
-    /// Get flow history for an edge.
+    /// Everything recorded for one edge.
     pub fn history(&self, from: &str, to: &str) -> &[Ternary] {
-        let key = format!("{}->{}", from, to);
-        self.flow_history.get(&key).map(|h| h.as_slice()).unwrap_or(&[])
+        let key = (from.to_string(), to.to_string());
+        self.flow_history.get(&key).map_or(&[], Vec::as_slice)
     }
 
-    /// Detect anomalous values: values that appear less than threshold fraction.
-    pub fn detect_anomalies(&self, from: &str, to: &str) -> Vec<Ternary> {
-        let key = format!("{}->{}", from, to);
-        let history = match self.flow_history.get(&key) {
-            Some(h) if !h.is_empty() => h,
-            _ => return Vec::new(),
-        };
-        let total = history.len() as f64;
-        let mut counts = HashMap::new();
-        for &v in history {
-            *counts.entry(v).or_insert(0usize) += 1;
+    /// Counts of negative, zero and positive on one edge.
+    fn counts(&self, from: &str, to: &str) -> [usize; 3] {
+        let mut counts = [0; 3];
+        for v in self.history(from, to) {
+            counts[(v.to_i8() + 1) as usize] += 1;
         }
         counts
-            .into_iter()
-            .filter(|(_, c)| (*c as f64 / total) < self.anomaly_threshold)
-            .map(|(v, _)| v)
-            .collect()
     }
 
-    /// Compute the dominant flow value (mode) for an edge.
+    /// Values whose share of the history is above zero but below the
+    /// threshold, in the order negative, zero, positive.
+    pub fn detect_anomalies(&self, from: &str, to: &str) -> Result<Vec<Ternary>, FluxError> {
+        if !self.anomaly_threshold.is_finite() {
+            return Err(FluxError::InvalidThreshold);
+        }
+        let total = self.history(from, to).len() as f64;
+        Ok((-1i8..=1)
+            .zip(self.counts(from, to))
+            .filter(|&(_, c)| c > 0 && (c as f64 / total) < self.anomaly_threshold)
+            .map(|(v, _)| Ternary::from_i8(v))
+            .collect())
+    }
+
+    /// The most frequent value, or `None` if there is no history or two values
+    /// tie for first place.
     pub fn dominant_value(&self, from: &str, to: &str) -> Option<Ternary> {
-        let key = format!("{}->{}", from, to);
-        let history = self.flow_history.get(&key)?;
-        if history.is_empty() {
-            return None;
-        }
-        let mut counts = HashMap::new();
-        for &v in history {
-            *counts.entry(v).or_insert(0usize) += 1;
-        }
-        counts.into_iter().max_by_key(|(_, c)| *c).map(|(v, _)| v)
+        let counts = self.counts(from, to);
+        let best = *counts.iter().max()?;
+        let mut leaders = (-1i8..=1).zip(counts).filter(|&(_, c)| c == best);
+        let (value, _) = leaders.next()?;
+        (best > 0 && leaders.next().is_none()).then(|| Ternary::from_i8(value))
     }
 
     /// Total observations across all edges.
@@ -378,35 +404,37 @@ impl FluxObserver {
 #[derive(Debug, Clone)]
 pub struct FluxBalancer;
 
+impl Default for FluxBalancer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl FluxBalancer {
     pub fn new() -> Self {
         Self
     }
 
-    /// Balance the outputs of a node to conserve the input sum.
-    /// Given input values and desired output count, produce balanced outputs.
-    pub fn balance_outputs(inputs: &[Ternary], output_count: usize) -> Vec<Ternary> {
-        if output_count == 0 {
-            return Vec::new();
+    /// Give every output the sign of the sum of the inputs. This keeps the
+    /// sign, not the sum.
+    pub fn balance_outputs(
+        inputs: &[Ternary],
+        output_count: usize,
+    ) -> Result<Vec<Ternary>, FluxError> {
+        if output_count > MAX_OUTPUTS {
+            return Err(FluxError::TooManyOutputs(output_count));
         }
-        let input_sum: i8 = inputs.iter().map(|t| t.to_i8()).sum::<i8>().clamp(-1, 1);
-        let target = Ternary::from_i8(input_sum);
-
-        // Distribute: fill with target value
-        vec![target; output_count]
+        Ok(vec![sign(total(inputs.iter().copied())); output_count])
     }
 
-    /// Compute the conservation error: difference between input and output sums.
+    /// The sign of (sum of inputs − sum of outputs).
     pub fn conservation_error(inputs: &[Ternary], outputs: &[Ternary]) -> i8 {
-        let in_sum: i8 = inputs.iter().map(|t| t.to_i8()).sum();
-        let out_sum: i8 = outputs.iter().map(|t| t.to_i8()).sum();
-        (in_sum - out_sum).clamp(-1, 1)
+        (total(inputs.iter().copied()) - total(outputs.iter().copied())).signum() as i8
     }
 
-    /// Check if a set of values is balanced (sums to zero in clamped ternary).
+    /// True if the values sum to zero.
     pub fn is_balanced(values: &[Ternary]) -> bool {
-        let sum: i8 = values.iter().map(|t| t.to_i8()).sum();
-        sum.clamp(-1, 1) == 0
+        total(values.iter().copied()) == 0
     }
 }
 
@@ -433,71 +461,79 @@ pub struct CompiledFlux {
 #[derive(Debug, Clone)]
 pub struct FluxCompiler;
 
+impl Default for FluxCompiler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl FluxCompiler {
     pub fn new() -> Self {
         Self
     }
-
-    /// Compile a flux graph into a sequential execution plan.
-    /// Returns None if the graph has cycles.
-    pub fn compile(graph: &FluxGraph) -> Option<CompiledFlux> {
-        let order = graph.topological_order()?;
-
-        let steps: Vec<ExecutionStep> = order
-            .iter()
+    /// Compile a graph into an execution plan.
+    pub fn compile(graph: &FluxGraph) -> Result<CompiledFlux, FluxError> {
+        graph.check()?;
+        let order = graph.topological_order().ok_or(FluxError::Cycle)?;
+        let mut incoming: HashMap<&str, Vec<(String, Ternary)>> = HashMap::new();
+        for edge in &graph.edges {
+            let list = incoming.entry(&edge.to).or_default();
+            list.push((edge.from.clone(), edge.weight));
+        }
+        let steps = order
+            .into_iter()
             .map(|node_id| {
-                let incoming: Vec<(String, Ternary)> = graph
-                    .incoming_edges(node_id)
-                    .iter()
-                    .map(|edge| (edge.from.clone(), edge.weight))
-                    .collect();
-                ExecutionStep {
-                    node_id: node_id.clone(),
-                    inputs: incoming,
-                }
+                let inputs = incoming.remove(node_id.as_str()).unwrap_or_default();
+                ExecutionStep { node_id, inputs }
             })
             .collect();
-
-        Some(CompiledFlux {
+        Ok(CompiledFlux {
             steps,
             input_ids: graph.inputs.clone(),
             output_ids: graph.outputs.clone(),
         })
     }
 
-    /// Execute a compiled flux plan with given input values.
-    pub fn execute(compiled: &CompiledFlux, nodes: &mut HashMap<String, FluxNode>, input_values: &[(String, Ternary)]) -> Vec<Option<Ternary>> {
-        let mut node_values: HashMap<String, Ternary> = HashMap::new();
-        for (id, val) in input_values {
-            node_values.insert(id.clone(), *val);
-        }
-
-        for step in &compiled.steps {
-            let input_val = if step.inputs.is_empty() {
-                // Source node: use provided input or default Zero
-                *node_values.get(&step.node_id).unwrap_or(&Ternary::Zero)
-            } else {
-                // Aggregate weighted inputs
-                let sum: i8 = step
-                    .inputs
-                    .iter()
-                    .filter_map(|(src, weight)| {
-                        node_values.get(src).map(|&v| ternary_multiply(v, *weight).to_i8())
-                    })
-                    .sum();
-                Ternary::from_i8(sum.clamp(-1, 1))
-            };
-
-            if let Some(node) = nodes.get_mut(&step.node_id) {
-                let output = node.evaluate(input_val);
-                node_values.insert(step.node_id.clone(), output);
+    /// Run a compiled plan with the given node table and external values.
+    pub fn execute(
+        compiled: &CompiledFlux,
+        nodes: &mut HashMap<String, FluxNode>,
+        input_values: &[(String, Ternary)],
+    ) -> Result<Vec<Ternary>, FluxError> {
+        let mut external: HashMap<&str, Ternary> = HashMap::new();
+        for (id, value) in input_values {
+            if !nodes.contains_key(id) {
+                return Err(FluxError::UnknownNode(id.clone()));
+            }
+            if external.insert(id, *value).is_some() {
+                return Err(FluxError::DuplicateInput(id.clone()));
             }
         }
-
+        let mut values: HashMap<&str, Ternary> = HashMap::new();
+        for step in &compiled.steps {
+            let mut sum = external
+                .get(step.node_id.as_str())
+                .map_or(0, |v| i64::from(v.to_i8()));
+            for (source, weight) in &step.inputs {
+                let value = values
+                    .get(source.as_str())
+                    .ok_or_else(|| FluxError::UnknownNode(source.clone()))?;
+                sum += i64::from(ternary_multiply(*value, *weight).to_i8());
+            }
+            let node = nodes
+                .get_mut(&step.node_id)
+                .ok_or_else(|| FluxError::UnknownNode(step.node_id.clone()))?;
+            values.insert(&step.node_id, node.evaluate(sign(sum)));
+        }
         compiled
             .output_ids
             .iter()
-            .map(|id| node_values.get(id).copied())
+            .map(|id| {
+                values
+                    .get(id.as_str())
+                    .copied()
+                    .ok_or_else(|| FluxError::UnknownNode(id.clone()))
+            })
             .collect()
     }
 }
@@ -542,9 +578,18 @@ mod tests {
 
     #[test]
     fn test_ternary_multiply() {
-        assert_eq!(ternary_multiply(Ternary::Negative, Ternary::Negative), Ternary::Positive);
-        assert_eq!(ternary_multiply(Ternary::Positive, Ternary::Zero), Ternary::Zero);
-        assert_eq!(ternary_multiply(Ternary::Negative, Ternary::Positive), Ternary::Negative);
+        assert_eq!(
+            ternary_multiply(Ternary::Negative, Ternary::Negative),
+            Ternary::Positive
+        );
+        assert_eq!(
+            ternary_multiply(Ternary::Positive, Ternary::Zero),
+            Ternary::Zero
+        );
+        assert_eq!(
+            ternary_multiply(Ternary::Negative, Ternary::Positive),
+            Ternary::Negative
+        );
     }
 
     #[test]
@@ -553,10 +598,10 @@ mod tests {
         graph.add_node(FluxNode::new("in"));
         graph.add_node(FluxNode::inverter("inv"));
         graph.add_node(FluxNode::new("out"));
-        graph.connect("in", "inv", Ternary::Positive);
-        graph.connect("inv", "out", Ternary::Positive);
-        graph.add_input("in");
-        graph.add_output("out");
+        graph.connect("in", "inv", Ternary::Positive).unwrap();
+        graph.connect("inv", "out", Ternary::Positive).unwrap();
+        graph.add_input("in").unwrap();
+        graph.add_output("out").unwrap();
         assert_eq!(graph.node_count(), 3);
         assert_eq!(graph.edge_count(), 2);
     }
@@ -567,8 +612,8 @@ mod tests {
         graph.add_node(FluxNode::new("a"));
         graph.add_node(FluxNode::new("b"));
         graph.add_node(FluxNode::new("c"));
-        graph.connect("a", "b", Ternary::Positive);
-        graph.connect("b", "c", Ternary::Positive);
+        graph.connect("a", "b", Ternary::Positive).unwrap();
+        graph.connect("b", "c", Ternary::Positive).unwrap();
         let order = graph.topological_order().unwrap();
         let a_pos = order.iter().position(|s| s == "a").unwrap();
         let b_pos = order.iter().position(|s| s == "b").unwrap();
@@ -582,8 +627,8 @@ mod tests {
         let mut graph = FluxGraph::new();
         graph.add_node(FluxNode::new("a"));
         graph.add_node(FluxNode::new("b"));
-        graph.connect("a", "b", Ternary::Positive);
-        graph.connect("b", "a", Ternary::Positive);
+        graph.connect("a", "b", Ternary::Positive).unwrap();
+        graph.connect("b", "a", Ternary::Positive).unwrap();
         assert!(graph.topological_order().is_none());
     }
 
@@ -593,12 +638,12 @@ mod tests {
         graph.add_node(FluxNode::new("in"));
         graph.add_node(FluxNode::inverter("inv"));
         graph.add_node(FluxNode::new("out"));
-        graph.connect("in", "inv", Ternary::Positive);
-        graph.connect("inv", "out", Ternary::Positive);
-        graph.add_input("in");
-        graph.add_output("out");
+        graph.connect("in", "inv", Ternary::Positive).unwrap();
+        graph.connect("inv", "out", Ternary::Positive).unwrap();
+        graph.add_input("in").unwrap();
+        graph.add_output("out").unwrap();
         let result = graph.evaluate(&[("in".to_string(), Ternary::Positive)]);
-        assert_eq!(result, vec![Some(Ternary::Negative)]);
+        assert_eq!(result, Ok(vec![Ternary::Negative]));
     }
 
     #[test]
@@ -626,14 +671,17 @@ mod tests {
         observer.observe("a", "b", Ternary::Positive);
         observer.observe("a", "b", Ternary::Positive);
         observer.observe("a", "b", Ternary::Negative);
-        let anomalies = observer.detect_anomalies("a", "b");
+        let anomalies = observer.detect_anomalies("a", "b").unwrap();
         assert!(anomalies.contains(&Ternary::Negative));
     }
 
     #[test]
     fn test_flux_balancer_balance_outputs() {
-        let outputs = FluxBalancer::balance_outputs(&[Ternary::Positive], 3);
-        assert_eq!(outputs, vec![Ternary::Positive, Ternary::Positive, Ternary::Positive]);
+        let outputs = FluxBalancer::balance_outputs(&[Ternary::Positive], 3).unwrap();
+        assert_eq!(
+            outputs,
+            vec![Ternary::Positive, Ternary::Positive, Ternary::Positive]
+        );
     }
 
     #[test]
@@ -646,7 +694,10 @@ mod tests {
 
     #[test]
     fn test_flux_balancer_is_balanced() {
-        assert!(FluxBalancer::is_balanced(&[Ternary::Positive, Ternary::Negative]));
+        assert!(FluxBalancer::is_balanced(&[
+            Ternary::Positive,
+            Ternary::Negative
+        ]));
         assert!(FluxBalancer::is_balanced(&[Ternary::Zero, Ternary::Zero]));
         assert!(!FluxBalancer::is_balanced(&[Ternary::Positive]));
     }
@@ -656,11 +707,11 @@ mod tests {
         let mut graph = FluxGraph::new();
         graph.add_node(FluxNode::new("in"));
         graph.add_node(FluxNode::inverter("inv"));
-        graph.connect("in", "inv", Ternary::Positive);
-        graph.add_input("in");
-        graph.add_output("inv");
+        graph.connect("in", "inv", Ternary::Positive).unwrap();
+        graph.add_input("in").unwrap();
+        graph.add_output("inv").unwrap();
         let compiled = FluxCompiler::compile(&graph);
-        assert!(compiled.is_some());
+        assert!(compiled.is_ok());
         assert_eq!(compiled.unwrap().steps.len(), 2);
     }
 
@@ -669,13 +720,17 @@ mod tests {
         let mut graph = FluxGraph::new();
         graph.add_node(FluxNode::new("in"));
         graph.add_node(FluxNode::inverter("inv"));
-        graph.connect("in", "inv", Ternary::Positive);
-        graph.add_input("in");
-        graph.add_output("inv");
+        graph.connect("in", "inv", Ternary::Positive).unwrap();
+        graph.add_input("in").unwrap();
+        graph.add_output("inv").unwrap();
         let compiled = FluxCompiler::compile(&graph).unwrap();
         let mut nodes = graph.nodes.clone();
-        let result = FluxCompiler::execute(&compiled, &mut nodes, &[("in".to_string(), Ternary::Positive)]);
-        assert_eq!(result, vec![Some(Ternary::Negative)]);
+        let result = FluxCompiler::execute(
+            &compiled,
+            &mut nodes,
+            &[("in".to_string(), Ternary::Positive)],
+        );
+        assert_eq!(result, Ok(vec![Ternary::Negative]));
     }
 
     #[test]
@@ -691,10 +746,14 @@ mod tests {
         let mut graph = FluxGraph::new();
         graph.add_node(FluxNode::new("in"));
         graph.add_node(FluxNode::new("out"));
-        graph.connect("in", "out", Ternary::Zero); // blocked
-        graph.add_input("in");
-        graph.add_output("out");
+        graph.connect("in", "out", Ternary::Zero).unwrap(); // blocked
+        graph.add_input("in").unwrap();
+        graph.add_output("out").unwrap();
         let result = graph.evaluate(&[("in".to_string(), Ternary::Positive)]);
-        assert_eq!(result, vec![Some(Ternary::Zero)]);
+        assert_eq!(result, Ok(vec![Ternary::Zero]));
     }
 }
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
